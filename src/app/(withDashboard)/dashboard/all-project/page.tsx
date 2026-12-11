@@ -12,7 +12,9 @@ import {
   CircleAlert,
   ExternalLink,
   FolderKanban,
+  GripVertical,
   LoaderCircle,
+  Minus,
   Pencil,
   Plus,
   RefreshCw,
@@ -27,6 +29,59 @@ type Notice = {
   message: string;
 } | null;
 
+const sortByDisplayOrder = (items: TProject[]) =>
+  [...items].sort((a, b) => {
+    const orderDifference =
+      (Number.isFinite(a.displayOrder)
+        ? a.displayOrder
+        : Number.MAX_SAFE_INTEGER) -
+      (Number.isFinite(b.displayOrder)
+        ? b.displayOrder
+        : Number.MAX_SAFE_INTEGER);
+
+    return orderDifference || a._id.localeCompare(b._id);
+  });
+
+const persistDisplayOrders = async (items: TProject[]) => {
+  const updates = items.filter(
+    (project, index) => project.displayOrder !== index + 1
+  );
+  if (updates.length === 0) return;
+
+  const maximumCurrentOrder = items.reduce(
+    (maximum, project) =>
+      Number.isFinite(project.displayOrder)
+        ? Math.max(maximum, project.displayOrder)
+        : maximum,
+    items.length
+  );
+  const temporaryOrderStart = maximumCurrentOrder + items.length + 1;
+  const moveProjects = async (orders: number[]) => {
+    const results = await Promise.allSettled(
+      items.map((project, index) =>
+        fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/project/${project._id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ displayOrder: orders[index] }),
+        }).then((res) => {
+          if (!res.ok) {
+            throw new Error(`Failed to update order for ${project._id}`);
+          }
+        })
+      )
+    );
+
+    if (results.some((result) => result.status === "rejected")) {
+      throw new Error("Unable to save all project positions.");
+    }
+  };
+
+  await moveProjects(
+    items.map((_, index) => temporaryOrderStart + index)
+  );
+  await moveProjects(items.map((_, index) => index + 1));
+};
+
 const AllProjects: React.FC = () => {
   const [projects, setProjects] = useState<TProject[]>([]);
   const [loading, setLoading] = useState(true);
@@ -35,12 +90,37 @@ const AllProjects: React.FC = () => {
   const [projectToDelete, setProjectToDelete] =
     useState<TProject | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [orderDrafts, setOrderDrafts] = useState<Record<string, string>>({});
+  const [pendingProjectOrder, setPendingProjectOrder] = useState<string[] | null>(
+    null
+  );
+  const [dragMode, setDragMode] = useState(false);
+  const [draggingProjectId, setDraggingProjectId] = useState<string | null>(
+    null
+  );
+  const [dragOverProjectId, setDragOverProjectId] = useState<string | null>(
+    null
+  );
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "published" | "draft">(
     "all"
   );
 
   const router = useRouter();
+  const hasPendingOrderChanges =
+    Object.keys(orderDrafts).length > 0 || pendingProjectOrder !== null;
+
+  const reloadProjects = async () => {
+    const res = await fetch(
+      `${process.env.NEXT_PUBLIC_API_URL}/api/project/all`
+    );
+    if (!res.ok) throw new Error("Failed to refresh projects");
+
+    const data = await res.json();
+    const items: TProject[] = Array.isArray(data?.data) ? data.data : [];
+    setProjects(sortByDisplayOrder(items));
+  };
 
   const fetchProjects = useCallback(async () => {
     setLoading(true);
@@ -54,7 +134,24 @@ const AllProjects: React.FC = () => {
       if (!res.ok) throw new Error("Failed to fetch projects");
 
       const data = await res.json();
-      setProjects(data?.data || []);
+      const items: TProject[] = Array.isArray(data?.data) ? data.data : [];
+      const orderedProjects = sortByDisplayOrder(items);
+      setProjects(
+        orderedProjects.map(
+        (project, index) => ({ ...project, displayOrder: index + 1 })
+        )
+      );
+
+      try {
+        await persistDisplayOrders(orderedProjects);
+      } catch (error) {
+        console.error("Error normalizing project order:", error);
+        setNotice({
+          type: "error",
+          message:
+            "Some project positions could not be saved. Refresh and try again.",
+        });
+      }
     } catch (error) {
       console.error("Error fetching projects:", error);
       setLoadError(true);
@@ -95,28 +192,36 @@ const AllProjects: React.FC = () => {
 
   const filteredProjects = useMemo(() => {
     const query = search.trim().toLowerCase();
+    const projectsById = new Map(
+      projects.map((project) => [project._id, project])
+    );
+    const orderedProjects = pendingProjectOrder
+      ? [
+          ...pendingProjectOrder
+            .map((id) => projectsById.get(id))
+            .filter((project): project is TProject => project !== undefined),
+          ...sortByDisplayOrder(projects).filter(
+            (project) => !pendingProjectOrder.includes(project._id)
+          ),
+        ]
+      : sortByDisplayOrder(projects);
 
-    return projects
-      .filter((project) => {
-        const matchesSearch =
-          !query ||
-          project.title?.toLowerCase().includes(query) ||
-          project._id?.toLowerCase().includes(query);
+    return orderedProjects.filter((project) => {
+      const matchesSearch =
+        !query ||
+        project.title?.toLowerCase().includes(query) ||
+        project._id?.toLowerCase().includes(query);
 
-        const isPublished = project.isActive !== false;
+      const isPublished = project.isActive !== false;
 
-        const matchesFilter =
-          filter === "all" ||
-          (filter === "published" && isPublished) ||
-          (filter === "draft" && !isPublished);
+      const matchesFilter =
+        filter === "all" ||
+        (filter === "published" && isPublished) ||
+        (filter === "draft" && !isPublished);
 
-        return matchesSearch && matchesFilter;
-      })
-      .sort(
-        (a, b) =>
-          (a.displayOrder ?? 0) - (b.displayOrder ?? 0)
-      );
-  }, [projects, search, filter]);
+      return matchesSearch && matchesFilter;
+    });
+  }, [projects, pendingProjectOrder, search, filter]);
 
   const handleEdit = (id: string) => {
     router.push(`/dashboard/edit-project/${id}`);
@@ -188,53 +293,140 @@ const AllProjects: React.FC = () => {
     }
   };
 
-  const handleOrderChange = async (
-    project: TProject,
-    value: number
-  ) => {
-    const previousOrder = project.displayOrder;
-    const displayOrder = Math.max(0, value || 0);
+  const handleIndexDraftChange = (project: TProject, value: number) => {
+    setOrderDrafts((previous) => ({
+      ...previous,
+      [project._id]: String(value),
+    }));
+  };
 
-    setProjects((previous) =>
-      previous.map((item) =>
-        item._id === project._id
-          ? { ...item, displayOrder }
-          : item
-      )
-    );
+  const handleSaveOrderChanges = async () => {
+    if (!hasPendingOrderChanges) return;
 
-    try {
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/api/project/${project._id}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ displayOrder }),
-        }
+    const currentProjects = sortByDisplayOrder(projects);
+    let reorderedProjects: TProject[];
+
+    if (pendingProjectOrder) {
+      const projectsById = new Map(
+        currentProjects.map((project) => [project._id, project])
       );
+      reorderedProjects = pendingProjectOrder
+        .map((id) => projectsById.get(id))
+        .filter((project): project is TProject => project !== undefined);
+    } else {
+      const assignedPositions = new Map<number, TProject>();
+      const assignedProjectIds = new Set<string>();
 
-      if (!res.ok) throw new Error("Failed to update display order");
+      for (const [projectId, draftValue] of Object.entries(orderDrafts)) {
+        const project = currentProjects.find((item) => item._id === projectId);
+        const position = Number(draftValue);
+        if (!project || position === project.displayOrder) continue;
 
+        if (
+          !Number.isInteger(position) ||
+          position < 1 ||
+          position > currentProjects.length
+        ) {
+          setNotice({
+            type: "error",
+            message: `Choose a whole-number position between 1 and ${currentProjects.length}.`,
+          });
+          return;
+        }
+
+        if (assignedPositions.has(position)) {
+          setNotice({
+            type: "error",
+            message: "Each project must have a different position.",
+          });
+          return;
+        }
+
+        assignedPositions.set(position, project);
+        assignedProjectIds.add(projectId);
+      }
+
+      const remainingProjects = currentProjects.filter(
+        (project) => !assignedProjectIds.has(project._id)
+      );
+      reorderedProjects = Array.from(
+        { length: currentProjects.length },
+        (_, index) =>
+          assignedPositions.get(index + 1) ?? remainingProjects.shift()
+      ).filter((project): project is TProject => project !== undefined);
+    }
+
+    if (reorderedProjects.length !== currentProjects.length) {
+      setNotice({
+        type: "error",
+        message: "Unable to apply the requested project order.",
+      });
+      return;
+    }
+
+    const normalizedProjects = reorderedProjects.map((project, index) => ({
+      ...project,
+      displayOrder: index + 1,
+    }));
+
+    setProjects(normalizedProjects);
+    setSavingOrder(true);
+    try {
+      await persistDisplayOrders(reorderedProjects);
+      setOrderDrafts({});
+      setPendingProjectOrder(null);
       setNotice({
         type: "success",
-        message: "Display order saved successfully.",
+        message: "Project order saved successfully.",
       });
     } catch (error) {
       console.error(error);
-
-      setProjects((previous) =>
-        previous.map((item) =>
-          item._id === project._id
-            ? { ...item, displayOrder: previousOrder }
-            : item
-        )
-      );
-
+      try {
+        await reloadProjects();
+      } catch (reloadError) {
+        console.error("Error reloading project order:", reloadError);
+      }
       setNotice({
         type: "error",
-        message: "Unable to save display order. Please try again.",
+        message:
+          "Unable to save the complete project order. Refresh and try again.",
       });
+    } finally {
+      setSavingOrder(false);
     }
+  };
+
+  const handleProjectDrop = (
+    event: React.DragEvent<HTMLTableRowElement>,
+    targetProject: TProject
+  ) => {
+    event.preventDefault();
+    const draggedProjectId = event.dataTransfer.getData("text/plain");
+    const draggedProject = projects.find(
+      (project) => project._id === draggedProjectId
+    );
+
+    if (draggedProject && draggedProject._id !== targetProject._id) {
+      const orderedIds =
+        pendingProjectOrder ??
+        sortByDisplayOrder(projects).map((item) => item._id);
+      const sourceIndex = orderedIds.indexOf(draggedProject._id);
+      const targetIndex = orderedIds.indexOf(targetProject._id);
+      if (sourceIndex !== -1 && targetIndex !== -1) {
+        const reorderedIds = [...orderedIds];
+        reorderedIds.splice(sourceIndex, 1);
+        reorderedIds.splice(targetIndex, 0, draggedProject._id);
+        setPendingProjectOrder(reorderedIds);
+        setOrderDrafts(
+          Object.fromEntries(
+            reorderedIds.map((id, index) => [id, String(index + 1)])
+          )
+        );
+      }
+    }
+
+    setDraggingProjectId(null);
+    setDragOverProjectId(null);
   };
 
   const handleDelete = async () => {
@@ -250,14 +442,29 @@ const AllProjects: React.FC = () => {
 
       if (!res.ok) throw new Error("Failed to delete project");
 
-      setProjects((previous) =>
-        previous.filter((project) => project._id !== projectToDelete._id)
+      const remainingProjects = sortByDisplayOrder(
+        projects.filter((project) => project._id !== projectToDelete._id)
       );
-
-      setNotice({
-        type: "success",
-        message: "Project deleted successfully.",
-      });
+      setProjects(
+        remainingProjects.map((project, index) => ({
+          ...project,
+          displayOrder: index + 1,
+        }))
+      );
+      try {
+        await persistDisplayOrders(remainingProjects);
+        setNotice({
+          type: "success",
+          message: "Project deleted and remaining projects reordered.",
+        });
+      } catch (error) {
+        console.error("Error reordering projects after deletion:", error);
+        setNotice({
+          type: "error",
+          message:
+            "Project deleted, but some positions could not be updated. Refresh and try again.",
+        });
+      }
 
       setProjectToDelete(null);
     } catch (error) {
@@ -405,8 +612,48 @@ const AllProjects: React.FC = () => {
 
               <button
                 type="button"
+                onClick={() => {
+                  setDragMode((enabled) => !enabled);
+                  setDraggingProjectId(null);
+                  setDragOverProjectId(null);
+                }}
+                disabled={
+                  savingOrder ||
+                  deleting ||
+                  (Object.keys(orderDrafts).length > 0 &&
+                    pendingProjectOrder === null)
+                }
+                aria-pressed={dragMode}
+                className={`${buttonBase} border ${
+                  dragMode
+                    ? "border-teal-700 bg-teal-700 text-white hover:bg-teal-800"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <GripVertical size={16} />
+                {dragMode ? "Done reordering" : "Drag to reorder"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSaveOrderChanges()}
+                disabled={!hasPendingOrderChanges || savingOrder || deleting}
+                className={`${buttonBase} bg-teal-700 text-white hover:bg-teal-800`}
+              >
+                {savingOrder ? (
+                  <LoaderCircle size={16} className="animate-spin" />
+                ) : (
+                  <Check size={16} />
+                )}
+                Save changes
+              </button>
+
+              <button
+                type="button"
                 onClick={() => void fetchProjects()}
-                disabled={loading}
+                disabled={
+                  loading || savingOrder || deleting || hasPendingOrderChanges
+                }
                 className={`${buttonBase} border border-slate-200 bg-white text-slate-600 hover:bg-slate-50`}
                 aria-label="Refresh projects"
               >
@@ -494,7 +741,7 @@ const AllProjects: React.FC = () => {
                         Project ID
                       </th>
                       <th className="px-4 py-4 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                        Display order
+                        Position
                       </th>
                       <th className="px-4 py-4 text-xs font-semibold uppercase tracking-wider text-slate-500">
                         Status
@@ -508,11 +755,40 @@ const AllProjects: React.FC = () => {
                   <tbody className="divide-y divide-slate-100">
                     {filteredProjects.map((project) => {
                       const isPublished = project.isActive !== false;
+                      const draftPosition = Number(orderDrafts[project._id]);
+                      const requestedPosition = Number.isInteger(draftPosition)
+                        ? draftPosition
+                        : project.displayOrder;
 
                       return (
                         <tr
                           key={project._id}
-                          className="group transition-colors hover:bg-slate-50/80"
+                          draggable={dragMode && !savingOrder && !deleting}
+                          onDragStart={(event) => {
+                            event.dataTransfer.setData("text/plain", project._id);
+                            event.dataTransfer.effectAllowed = "move";
+                            setDraggingProjectId(project._id);
+                          }}
+                          onDragOver={(event) => {
+                            if (!dragMode) return;
+                            event.preventDefault();
+                            event.dataTransfer.dropEffect = "move";
+                            setDragOverProjectId(project._id);
+                          }}
+                          onDrop={(event) => handleProjectDrop(event, project)}
+                          onDragEnd={() => {
+                            setDraggingProjectId(null);
+                            setDragOverProjectId(null);
+                          }}
+                          className={`group transition-colors hover:bg-slate-50/80 ${
+                            dragMode ? "cursor-grab" : ""
+                          } ${
+                            draggingProjectId === project._id ? "opacity-50" : ""
+                          } ${
+                            dragOverProjectId === project._id
+                              ? "ring-2 ring-inset ring-teal-500"
+                              : ""
+                          }`}
                         >
                           <td className="px-5 py-4">
                             <div className="flex items-center gap-3">
@@ -541,33 +817,81 @@ const AllProjects: React.FC = () => {
                           </td>
 
                           <td className="px-4 py-4">
-                            <input
-                              type="number"
-                              min={0}
-                              step={1}
-                              aria-label={`Display order for ${project.title}`}
-                              value={project.displayOrder ?? 0}
-                              onChange={(event) => {
-                                const value = Number(event.target.value);
-                                setProjects((previous) =>
-                                  previous.map((item) =>
-                                    item._id === project._id
-                                      ? {
-                                          ...item,
-                                          displayOrder: value,
-                                        }
-                                      : item
-                                  )
-                                );
-                              }}
-                              onBlur={(event) => {
-                                void handleOrderChange(
-                                  project,
-                                  Number(event.target.value)
-                                );
-                              }}
-                              className="h-9 w-20 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-700 outline-none transition focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10"
-                            />
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={1}
+                                max={projects.length}
+                                step={1}
+                                disabled={
+                                  savingOrder ||
+                                  deleting ||
+                                  dragMode ||
+                                  pendingProjectOrder !== null
+                                }
+                                aria-label={`Position for ${project.title}`}
+                                value={
+                                  orderDrafts[project._id] ??
+                                  String(project.displayOrder)
+                                }
+                                onChange={(event) => {
+                                  setOrderDrafts((previous) => ({
+                                    ...previous,
+                                    [project._id]: event.target.value,
+                                  }));
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    void handleSaveOrderChanges();
+                                  }
+                                }}
+                                className="h-9 w-16 appearance-none rounded-lg border border-slate-200 bg-white px-2 text-sm text-slate-700 outline-none transition [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10"
+                              />
+                              <div className="flex flex-col gap-0.5">
+                                <button
+                                  type="button"
+                                  aria-label={`Increase position for ${project.title}`}
+                                  title="Move down"
+                                  disabled={
+                                    savingOrder ||
+                                    deleting ||
+                                    dragMode ||
+                                    pendingProjectOrder !== null ||
+                                    requestedPosition >= projects.length
+                                  }
+                                  onClick={() =>
+                                    handleIndexDraftChange(
+                                      project,
+                                      requestedPosition + 1
+                                    )
+                                  }
+                                  className="flex h-4 w-5 items-center justify-center rounded border border-slate-200 text-slate-500 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                  <Plus size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Decrease position for ${project.title}`}
+                                  title="Move up"
+                                  disabled={
+                                    savingOrder ||
+                                    deleting ||
+                                    dragMode ||
+                                    pendingProjectOrder !== null ||
+                                    requestedPosition <= 1
+                                  }
+                                  onClick={() =>
+                                    handleIndexDraftChange(
+                                      project,
+                                      requestedPosition - 1
+                                    )
+                                  }
+                                  className="flex h-4 w-5 items-center justify-center rounded border border-slate-200 text-slate-500 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                  <Minus size={11} />
+                                </button>
+                              </div>
+                            </div>
                           </td>
 
                           <td className="px-4 py-4">
@@ -579,6 +903,7 @@ const AllProjects: React.FC = () => {
                                   !isPublished
                                 )
                               }
+                              disabled={savingOrder || deleting}
                               className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 ${
                                 isPublished
                                   ? "border-emerald-200 bg-emerald-50 text-emerald-700"
@@ -621,6 +946,9 @@ const AllProjects: React.FC = () => {
 
                               <button
                                 type="button"
+                                disabled={
+                                  savingOrder || deleting || hasPendingOrderChanges
+                                }
                                 onClick={() => setProjectToDelete(project)}
                                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-600 transition hover:border-red-300 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                                 title="Delete project"

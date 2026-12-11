@@ -229,6 +229,7 @@ const DashboardPage = () => {
   const [settings, setSettings] = useState<PortfolioSettings>(
     defaultPortfolioSettings,
   );
+  const savedSettingsSnapshot = useRef(JSON.stringify(defaultPortfolioSettings));
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -245,7 +246,7 @@ const DashboardPage = () => {
 
         console.log(portfolio);
 
-        setSettings({
+        const loadedSettings = {
           ...defaultPortfolioSettings,
           ...portfolio,
           header: {
@@ -277,7 +278,9 @@ const DashboardPage = () => {
           softSkills: Array.isArray(portfolio?.softSkills)
             ? portfolio.softSkills
             : defaultPortfolioSettings.softSkills,
-        });
+        };
+        savedSettingsSnapshot.current = JSON.stringify(loadedSettings);
+        setSettings(loadedSettings);
       } catch {
         setError("Could not load portfolio settings.");
       } finally {
@@ -609,13 +612,15 @@ const DashboardPage = () => {
     setError("");
 
     try {
+      const settingsToSave = settings;
       await savePortfolioSettings({
-        ...settings,
-        experience: settings.experience.map((item, index) => ({
+        ...settingsToSave,
+        experience: settingsToSave.experience.map((item, index) => ({
           ...item,
           order: index,
         })),
       });
+      savedSettingsSnapshot.current = JSON.stringify(settingsToSave);
       alert("Portfolio settings saved successfully");
     } catch (err) {
       setError(
@@ -661,7 +666,9 @@ const DashboardPage = () => {
           </div>
           <button
             onClick={handleSave}
-            disabled={saving}
+            disabled={
+              saving || JSON.stringify(settings) === savedSettingsSnapshot.current
+            }
             className={primaryBtnCls}
           >
             {saving ? "Saving..." : "Save changes"}
@@ -921,7 +928,7 @@ const DashboardPage = () => {
           >
             <div className="space-y-4">
               {settings.education.map((item, index) => (
-                <div key={`${item.degree}-${index}`} className={entryCls}>
+                <div key={`education-${index}`} className={entryCls}>
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-sm font-semibold text-slate-800">
@@ -1216,7 +1223,7 @@ const DashboardPage = () => {
                     <div className="flex flex-wrap gap-2">
                       {(item.skills ?? []).map((skill, skillIndex) => (
                         <input
-                          key={`${item.title}-skill-${skillIndex}`}
+                          key={`experience-${index}-skill-${skillIndex}`}
                           value={skill}
                           onChange={(e) =>
                             updateExperienceList(
@@ -1440,7 +1447,7 @@ const DashboardPage = () => {
           >
             <div className="space-y-3">
               {settings.softSkills.map((skill, index) => (
-                <div key={`${skill}-${index}`} className="flex gap-2">
+                <div key={`soft-skill-${index}`} className="flex gap-2">
                   <input
                     value={skill}
                     onChange={(event) =>

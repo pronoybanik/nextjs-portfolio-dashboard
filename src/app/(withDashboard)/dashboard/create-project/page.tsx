@@ -12,7 +12,6 @@ interface ProjectFormData {
   liveLink: string;
   image: FileList;
   isActive: boolean;
-  displayOrder: number;
 }
 
 const CATEGORIES = [
@@ -91,7 +90,7 @@ const CreateProject = () => {
     reset,
     resetField,
   } = useForm<ProjectFormData>({
-    defaultValues: { isActive: true, displayOrder: 0 },
+    defaultValues: { isActive: true },
   });
 
   const router = useRouter();
@@ -128,6 +127,30 @@ const CreateProject = () => {
     setLoading(true);
 
     try {
+      const projectsResponse = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL}/api/project/all`
+      );
+      if (!projectsResponse.ok) {
+        throw new Error("Unable to determine the next project position.");
+      }
+
+      const projectsData = await projectsResponse.json();
+      if (!Array.isArray(projectsData?.data)) {
+        throw new Error("Project list response did not contain a project array.");
+      }
+
+      const existingProjects: { displayOrder?: number }[] =
+        projectsData.data;
+      const nextDisplayOrder =
+        existingProjects.reduce(
+          (maxOrder: number, project: { displayOrder?: number }) =>
+            typeof project.displayOrder === "number" &&
+            Number.isInteger(project.displayOrder)
+              ? Math.max(maxOrder, project.displayOrder)
+              : maxOrder,
+          0
+        ) + 1;
+
       const formData = new FormData();
       formData.append("file", imageValue);
       formData.append("upload_preset", "Book-sell-shop");
@@ -162,7 +185,7 @@ const CreateProject = () => {
         liveLink: data.liveLink,
         category: data.category,
         isActive: data.isActive,
-        displayOrder: data.displayOrder,
+        displayOrder: nextDisplayOrder,
       };
 
       const projectResponse = await fetch(
@@ -383,21 +406,10 @@ const CreateProject = () => {
                 </span>
               </label>
 
-              <Field
-                label="Display order"
-                hint="Lower numbers appear first."
-                error={errors.displayOrder?.message}
-              >
-                <input
-                  type="number"
-                  min={0}
-                  {...register("displayOrder", {
-                    valueAsNumber: true,
-                    min: { value: 0, message: "Use 0 or higher" },
-                  })}
-                  className={inputClass}
-                />
-              </Field>
+              <p className="text-xs text-slate-500">
+                New projects are added at the end of the project order. Change
+                positions from the All Projects page.
+              </p>
             </Section>
           </aside>
         </div>
